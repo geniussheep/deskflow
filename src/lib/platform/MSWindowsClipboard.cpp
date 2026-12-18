@@ -29,6 +29,7 @@ MSWindowsClipboard::MSWindowsClipboard(HWND window)
   // add converters, most desired first
   m_converters.push_back(new MSWindowsClipboardUTF16Converter);
   m_converters.push_back(new MSWindowsClipboardBitmapConverter);
+  m_converters.push_back(new MSWindowsClipboardPNGConverter);
   m_converters.push_back(new MSWindowsClipboardHTMLConverter);
 }
 
@@ -96,12 +97,19 @@ void MSWindowsClipboard::add(Format format, const std::string &data)
 
     // skip converters for other formats
     if (converter->getFormat() == format) {
+      const auto nativeFormat = converter->getWin32Format();
+      if (nativeFormat == 0) {
+        continue;
+      }
       HANDLE win32Data = converter->fromIClipboard(data);
       if (win32Data != nullptr) {
         LOG_DEBUG("add %d bytes to clipboard format: %d", data.size(), format);
-        m_facade->write(win32Data, converter->getWin32Format());
+        m_facade->write(win32Data, nativeFormat);
         isSucceeded = true;
-        break;
+        // Publish both DIB and PNG on the same Windows clipboard item.
+        if (format != Format::Bitmap) {
+          break;
+        }
       } else {
         LOG_DEBUG("failed to convert clipboard data to platform format");
       }
@@ -157,7 +165,8 @@ bool MSWindowsClipboard::has(Format format) const
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
     IMSWindowsClipboardConverter *converter = *index;
     if (converter->getFormat() == format) {
-      if (IsClipboardFormatAvailable(converter->getWin32Format())) {
+      const auto nativeFormat = converter->getWin32Format();
+      if (nativeFormat != 0 && IsClipboardFormatAvailable(nativeFormat)) {
         return true;
       }
     }
@@ -167,34 +176,22 @@ bool MSWindowsClipboard::has(Format format) const
 
 std::string MSWindowsClipboard::get(Format format) const
 {
-  // find the converter for the first clipboard format we can handle
-  IMSWindowsClipboardConverter *converter = nullptr;
-  for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
-
-    converter = *index;
-    if (converter->getFormat() == format) {
-      break;
+  for (const auto *converter : m_converters) {
+    if (converter->getFormat() != format) {
+      continue;
     }
-    converter = nullptr;
+    const auto nativeFormat = converter->getWin32Format();
+    if (nativeFormat == 0 || !IsClipboardFormatAvailable(nativeFormat)) {
+      continue;
+    }
+    if (const auto data = GetClipboardData(nativeFormat)) {
+      auto result = converter->toIClipboard(data);
+      if (!result.empty()) {
+        return result;
+      }
+    }
   }
-
-  // if no converter then we don't recognize any formats
-  if (converter == nullptr) {
-    LOG_WARN("no converter for format %d", format);
-    return std::string();
-  }
-
-  // get a handle to the clipboard data
-  HANDLE win32Data = GetClipboardData(converter->getWin32Format());
-  if (win32Data == nullptr) {
-    // nb: can't cause this using integ tests; this is only caused when
-    // the selected converter returns an invalid format -- which you
-    // cannot cause using public functions.
-    return std::string();
-  }
-
-  // convert
-  return converter->toIClipboard(win32Data);
+  return {};
 }
 
 void MSWindowsClipboard::clearConverters()

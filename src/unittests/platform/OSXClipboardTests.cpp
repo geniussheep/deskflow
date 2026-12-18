@@ -9,7 +9,11 @@
 #include "OSXClipboardTests.h"
 
 #include "platform/OSXClipboard.h"
+#include "platform/OSXClipboardBMPConverter.h"
 #include "platform/OSXClipboardUTF8Converter.h"
+
+#include <ImageIO/ImageIO.h>
+#include <QImage>
 
 void OSXClipboardTests::open()
 {
@@ -37,6 +41,86 @@ void OSXClipboardTests::formatConvert_UTF8()
   QCOMPARE(converter.getOSXFormat(), CFSTR("public.utf8-plain-text"));
   QCOMPARE(converter.fromIClipboard("test data\n"), "test data\r");
   QCOMPARE(converter.toIClipboard("test data\r"), "test data\n");
+}
+
+void OSXClipboardTests::sharesNativeScreenshot_data()
+{
+  QTest::addColumn<QByteArray>("type");
+  QTest::addColumn<QSize>("dimensions");
+  QTest::newRow("Mac PNG screenshot") << QByteArray("public.png") << QSize(3, 2);
+  QTest::newRow("Mac TIFF screenshot") << QByteArray("public.tiff") << QSize(3, 2);
+  QTest::newRow("Full HD screenshot") << QByteArray("public.png") << QSize(1920, 1080);
+}
+
+void OSXClipboardTests::sharesNativeScreenshot()
+{
+  QFETCH(QByteArray, type);
+  QFETCH(QSize, dimensions);
+  const auto format = IClipboard::Format::Bitmap;
+
+  // A named test pasteboard keeps the user's regular clipboard untouched.
+  PasteboardRef board = nullptr;
+  QCOMPARE(PasteboardCreate(nullptr, &board), noErr);
+  CFStringRef name = nullptr;
+  QCOMPARE(PasteboardCopyName(board, &name), noErr);
+  OSXClipboard clipboard(name);
+  CFRelease(name);
+  auto flavor = CFStringCreateWithCString(kCFAllocatorDefault, type.constData(), kCFStringEncodingASCII);
+  QVERIFY(flavor);
+
+  auto colorSpace = CGColorSpaceCreateDeviceRGB();
+  auto context = CGBitmapContextCreate(
+      nullptr, dimensions.width(), dimensions.height(), 8, 0, colorSpace, kCGImageAlphaNoneSkipLast
+  );
+  CFRelease(colorSpace);
+  QVERIFY(context);
+  CGContextSetRGBFillColor(context, 1, 0, 0, 1);
+  CGContextFillRect(context, CGRectMake(0, 0, dimensions.width(), dimensions.height()));
+  auto image = CGBitmapContextCreateImage(context);
+  CGContextRelease(context);
+  QVERIFY(image);
+
+  auto encoded = CFDataCreateMutable(kCFAllocatorDefault, 0);
+  auto encoder = CGImageDestinationCreateWithData(encoded, flavor, 1, nullptr);
+  QVERIFY(encoder);
+  CGImageDestinationAddImage(encoder, image, nullptr);
+  QVERIFY(CGImageDestinationFinalize(encoder));
+  CFRelease(encoder);
+  CGImageRelease(image);
+  QCOMPARE(PasteboardClear(board), noErr);
+  QCOMPARE(PasteboardPutItemFlavor(board, &board, flavor, encoded, kPasteboardFlavorNoFlags), noErr);
+  CFRelease(encoded);
+
+  clipboard.synchronize();
+  QVERIFY(clipboard.has(format));
+  const auto dib = clipboard.get(format);
+  QVERIFY(!dib.empty());
+  OSXClipboardBMPConverter bmp;
+  const auto bmpFile = bmp.fromIClipboard(dib);
+  const auto decoded = QImage::fromData(QByteArray::fromStdString(bmpFile), "BMP");
+  QCOMPARE(decoded.size(), dimensions);
+  if (dimensions.width() == 1920) {
+    QVERIFY(dib.size() > 3 * 1024 * 1024);
+  }
+  QCOMPARE(decoded.pixelColor(1, 1), QColor(Qt::red));
+
+  QVERIFY(clipboard.empty());
+  clipboard.add(format, dib);
+  const auto text = QString::fromUtf8(u8"\u5FAE\u4FE1\u622A\u56FE\u548C\u6587\u5B57").toUtf8().toStdString();
+  clipboard.add(IClipboard::Format::Text, text);
+  QCOMPARE(clipboard.get(IClipboard::Format::Text), text);
+  PasteboardSynchronize(board);
+  PasteboardItemID item;
+  QCOMPARE(PasteboardGetItemIdentifier(board, 1, &item), noErr);
+  CFDataRef outgoing = nullptr;
+  QCOMPARE(PasteboardCopyItemFlavorData(board, item, flavor, &outgoing), noErr);
+  auto source = CGImageSourceCreateWithData(outgoing, nullptr);
+  QVERIFY(source);
+  QVERIFY(CFEqual(CGImageSourceGetType(source), flavor));
+  CFRelease(source);
+  CFRelease(outgoing);
+  CFRelease(flavor);
+  CFRelease(board);
 }
 
 QTEST_MAIN(OSXClipboardTests)

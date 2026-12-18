@@ -22,3 +22,13 @@ public:
   HANDLE fromIClipboard(const std::string &) const override;
   std::string toIClipboard(HANDLE) const override;
 };
+
+// Some screenshot and paste targets use the registered PNG clipboard format.
+class MSWindowsClipboardPNGConverter final : public IMSWindowsClipboardConverter
+{
+public:
+  IClipboard::Format getFormat() const override;
+  UINT getWin32Format() const override;
+  HANDLE fromIClipboard(const std::string &) const override;
+  std::string toIClipboard(HANDLE) const override;
+};

@@ -385,7 +385,7 @@ QVariant Settings::defaultValue(const QString &key)
     return 250;
 
   if (key == Server::ClipboardSize)
-    return 3; // 3 MiB
+    return 32; // Accommodates a 4K uncompressed clipboard bitmap by default.
 
   return QVariant();
 }

@@ -10,9 +10,13 @@
 
 #include "base/Log.h"
 
+#include <QBuffer>
+#include <QImage>
+#include <QImageReader>
 #include <QtEndian>
 
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -48,6 +52,60 @@ bool normaliseMalformedMacDib(const std::string &data, std::string &normalisedDa
   normalisedData += data.substr(sizeof(BITMAPINFOHEADER));
   LOG_INFO("normalised malformed macOS clipboard image to BI_RGB");
   return true;
+}
+
+constexpr qsizetype kBmpFileHeaderSize = 14;
+constexpr size_t kMaxEncodedImageBytes = 64 * 1024 * 1024;
+constexpr qint64 kMaxImagePixels = 32 * 1024 * 1024;
+
+QImage readImage(QByteArray &data, const char *format)
+{
+  QBuffer source(&data);
+  if (!source.open(QIODevice::ReadOnly)) {
+    return {};
+  }
+  QImageReader reader(&source, format);
+  const auto dimensions = reader.size();
+  if (dimensions.isEmpty() || qint64(dimensions.width()) * dimensions.height() > kMaxImagePixels) {
+    return {};
+  }
+  return reader.read();
+}
+
+QByteArray wrapScreenshotDib(const std::string &data)
+{
+  if (data.size() < sizeof(BITMAPINFOHEADER) || data.size() > kMaxEncodedImageBytes) {
+    return {};
+  }
+  const auto *raw = reinterpret_cast<const quint8 *>(data.data());
+  const auto headerSize = qFromLittleEndian<quint32>(raw);
+  if (headerSize < sizeof(BITMAPINFOHEADER) || headerSize >= data.size()) {
+    return {};
+  }
+  const auto bits = qFromLittleEndian<quint16>(raw + 14);
+  if (bits != 24 && bits != 32) {
+    return {}; // Only add PNG for true-colour screenshots. Other DIBs still pass through unchanged.
+  }
+  const auto compression = qFromLittleEndian<quint32>(raw + 16);
+  if (compression != BI_RGB && compression != BI_BITFIELDS) {
+    return {};
+  }
+  auto offset = quint64(headerSize) + quint64(qFromLittleEndian<quint32>(raw + 32)) * sizeof(RGBQUAD);
+  if (headerSize == sizeof(BITMAPINFOHEADER) && compression == BI_BITFIELDS) {
+    offset += 3 * sizeof(DWORD);
+  }
+  if (offset >= data.size()) {
+    return {};
+  }
+
+  QByteArray bmp(kBmpFileHeaderSize, '\0');
+  auto *header = reinterpret_cast<quint8 *>(bmp.data());
+  header[0] = 'B';
+  header[1] = 'M';
+  qToLittleEndian<quint32>(quint32(kBmpFileHeaderSize + data.size()), header + 2);
+  qToLittleEndian<quint32>(quint32(kBmpFileHeaderSize + offset), header + 10);
+  bmp.append(data.data(), static_cast<qsizetype>(data.size()));
+  return bmp;
 }
 } // namespace
 
@@ -175,4 +233,68 @@ std::string MSWindowsClipboardBitmapConverter::toIClipboard(HANDLE data) const
   GlobalUnlock(data);
 
   return image;
+}
+
+IClipboard::Format MSWindowsClipboardPNGConverter::getFormat() const
+{
+  return IClipboard::Format::Bitmap;
+}
+
+UINT MSWindowsClipboardPNGConverter::getWin32Format() const
+{
+  static const UINT format = RegisterClipboardFormatW(L"PNG");
+  return format;
+}
+
+HANDLE MSWindowsClipboardPNGConverter::fromIClipboard(const std::string &data) const
+{
+  std::string corrected;
+  const auto &dib = normaliseMalformedMacDib(data, corrected) ? corrected : data;
+  auto bmp = wrapScreenshotDib(dib);
+  if (bmp.isEmpty()) {
+    return nullptr;
+  }
+  const auto image = readImage(bmp, "bmp");
+  QByteArray png;
+  QBuffer destination(&png);
+  if (image.isNull() || !destination.open(QIODevice::WriteOnly) || !image.save(&destination, "PNG")) {
+    return nullptr;
+  }
+
+  const auto handle = GlobalAlloc(GMEM_MOVEABLE, png.size());
+  if (!handle) {
+    return nullptr;
+  }
+  auto *out = GlobalLock(handle);
+  if (!out) {
+    GlobalFree(handle);
+    return nullptr;
+  }
+  std::memcpy(out, png.constData(), png.size());
+  GlobalUnlock(handle);
+  return handle;
+}
+
+std::string MSWindowsClipboardPNGConverter::toIClipboard(HANDLE data) const
+{
+  const auto size = GlobalSize(data);
+  if (size == 0 || size > kMaxEncodedImageBytes) {
+    return {};
+  }
+  const auto *raw = static_cast<const char *>(GlobalLock(data));
+  if (!raw) {
+    return {};
+  }
+  QByteArray png(raw, static_cast<qsizetype>(size));
+  GlobalUnlock(data);
+
+  const auto image = readImage(png, "png");
+  QByteArray bmp;
+  QBuffer destination(&bmp);
+  if (image.isNull() || !destination.open(QIODevice::WriteOnly) ||
+      !image.convertToFormat(QImage::Format_RGB888).save(&destination, "BMP") || bmp.size() <= kBmpFileHeaderSize) {
+    return {};
+  }
+  // The protocol carries a DIB, without the BMP file header.
+  return std::string(bmp.constData() + kBmpFileHeaderSize, bmp.size() - kBmpFileHeaderSize);
 }
