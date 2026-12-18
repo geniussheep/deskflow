@@ -17,6 +17,7 @@ private Q_SLOTS:
   void formatConvert_UTF8();
   void sharesNativeScreenshot_data();
   void sharesNativeScreenshot();
+  void distinguishesRepeatedCopiesFromRemoteWrites();
 
 private:
   Log m_log;

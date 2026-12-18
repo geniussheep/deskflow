@@ -9,6 +9,7 @@
 #include "ClipboardTests.h"
 
 #include "deskflow/Clipboard.h"
+#include "deskflow/ClipboardSequence.h"
 
 void ClipboardTests::initTestCase()
 {
@@ -228,6 +229,20 @@ void ClipboardTests::equalClipboards()
   clipboard2.open(0);
   QCOMPARE(clipboard2.get(IClipboard::Format::Text), kTestString1);
   clipboard2.close();
+}
+
+void ClipboardTests::observesConsecutiveExternalClipboardChanges()
+{
+  deskflow::ClipboardSequence sequence;
+  sequence.reset(1);
+  QVERIFY(!sequence.observe(1, false));
+  QVERIFY(!sequence.observe(2, true));
+  QVERIFY(sequence.observe(3, false));
+  QVERIFY(sequence.observe(4, false)); // same external owner, new screenshot
+  QVERIFY(!sequence.observe(4, false)); // duplicate notification or polling
+  QVERIFY(!sequence.observe(5, true)); // remote data was installed, no echo
+  QVERIFY(sequence.observe(6, false));
+  QVERIFY(!sequence.observe(0, false));
 }
 
 QTEST_MAIN(ClipboardTests)

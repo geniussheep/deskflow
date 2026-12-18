@@ -499,11 +499,10 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
     if (m_enableClipboard) {
       // send the clipboard data to new active computer
       for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-        // Hackity hackity hack
-        if (m_clipboards[id].m_clipboard.marshall().size() > (m_maximumClipboardSize * 1024)) {
-          continue;
+        const auto &clipboard = m_clipboards[id];
+        if (!clipboard.m_clipboardPending && clipboard.m_clipboardData.size() <= getMaximumClipboardSizeBytes()) {
+          m_active->setClipboard(id, &clipboard.m_clipboard);
         }
-        m_active->setClipboard(id, &m_clipboards[id].m_clipboard);
       }
     }
 
@@ -1193,12 +1192,9 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
   clipboard.m_clipboardOwner = getName(grabber);
   clipboard.m_clipboardSeqNum = info->m_sequenceNumber;
 
-  // clear the clipboard data (since it's not known at this point)
-  if (clipboard.m_clipboard.open(0)) {
-    clipboard.m_clipboard.empty();
-    clipboard.m_clipboard.close();
-  }
-  clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
+  // A new owner has announced a copy, but the data can arrive after the
+  // cursor has already switched. Do not send an empty clipboard in between.
+  clipboard.m_clipboardPending = true;
 
   // tell all other computers to take ownership of clipboard.  tell the
   // grabber that it's clipboard isn't dirty.
@@ -1453,27 +1449,32 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
     return;
   }
 
-  // should be the expected client
-  assert(sender == m_clients.find(clipboard.m_clipboardOwner)->second);
-
-  // get data
-  sender->getClipboard(id, &clipboard.m_clipboard);
-
-  std::string data = clipboard.m_clipboard.marshall();
-  if (data.size() > m_maximumClipboardSize * 1024) {
-    LOG_WARN("not sending clipboard data, exceeds limit: %i KB", m_maximumClipboardSize);
+  // Data from a previous owner can finish arriving after a newer copy.
+  if (getName(sender) != clipboard.m_clipboardOwner) {
     return;
   }
 
-  // ignore if data hasn't changed
-  if (data == clipboard.m_clipboardData) {
+  Clipboard incoming;
+  if (!sender->getClipboard(id, &incoming)) {
+    return;
+  }
+  auto data = incoming.marshall();
+  if (data.size() > getMaximumClipboardSizeBytes()) {
+    LOG_WARN("not sending clipboard data, exceeds limit: %zu KB", m_maximumClipboardSize);
+    return;
+  }
+
+  // A new owner may have copied the same data; still satisfy its pending copy.
+  if (!clipboard.m_clipboardPending && data == clipboard.m_clipboardData) {
     LOG_DEBUG("ignored computer \"%s\" update of clipboard %d (unchanged)", clipboard.m_clipboardOwner.c_str(), id);
     return;
   }
 
   // got new data
   LOG_INFO("computer \"%s\" updated clipboard %d", clipboard.m_clipboardOwner.c_str(), id);
-  clipboard.m_clipboardData = data;
+  Clipboard::copy(&clipboard.m_clipboard, &incoming);
+  clipboard.m_clipboardData = std::move(data);
+  clipboard.m_clipboardPending = false;
 
   // tell all clients except the sender that the clipboard is dirty
   for (ClientList::const_iterator index = m_clients.begin(); index != m_clients.end(); ++index) {

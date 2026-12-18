@@ -164,10 +164,8 @@ bool OSXClipboard::synchronize()
   PasteboardSyncFlags flags = PasteboardSynchronize(m_pboard);
   LOG_VERBOSE("flags: %x", flags);
 
-  if (flags & kPasteboardModified) {
-    return true;
-  }
-  return false;
+  // A remote pasteboard write must not be announced as a new local copy.
+  return (flags & kPasteboardModified) != 0 && (flags & kPasteboardClientIsOwner) == 0;
 }
 
 void OSXClipboard::add(Format format, const std::string &data)

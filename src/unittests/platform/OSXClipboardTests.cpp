@@ -123,4 +123,32 @@ void OSXClipboardTests::sharesNativeScreenshot()
   CFRelease(board);
 }
 
+void OSXClipboardTests::distinguishesRepeatedCopiesFromRemoteWrites()
+{
+  PasteboardRef external = nullptr;
+  QCOMPARE(PasteboardCreate(nullptr, &external), noErr);
+  CFStringRef name = nullptr;
+  QCOMPARE(PasteboardCopyName(external, &name), noErr);
+  OSXClipboard clipboard(name);
+  CFRelease(name);
+
+  auto flavor = CFSTR("public.utf8-plain-text");
+  for (const auto &value : {QByteArray("first local copy"), QByteArray("second local copy")}) {
+    const auto data =
+        CFDataCreate(kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(value.constData()), value.size());
+    QCOMPARE(PasteboardClear(external), noErr);
+    QCOMPARE(PasteboardPutItemFlavor(external, &external, flavor, data, kPasteboardFlavorNoFlags), noErr);
+    CFRelease(data);
+    QVERIFY(clipboard.synchronize());
+    QCOMPARE(clipboard.get(IClipboard::Format::Text), value.toStdString());
+    QVERIFY(!clipboard.synchronize());
+  }
+
+  QVERIFY(clipboard.empty());
+  clipboard.add(IClipboard::Format::Text, "received from a peer");
+  QVERIFY(!clipboard.synchronize()); // Receiving clipboard data must not echo it.
+  QCOMPARE(clipboard.get(IClipboard::Format::Text), std::string("received from a peer"));
+  CFRelease(external);
+}
+
 QTEST_MAIN(OSXClipboardTests)
